@@ -24,6 +24,9 @@ for args in "01-first-run.sh --dry-run" "02-good-task.sh --dry-run" "03-bad-task
   check "dry-run: $args" bash -c "cd '$ROOT' && scripts/$args >/dev/null 2>&1"
 done
 
+# 04: разбор и итог оценки (scripts/eval_report.py) — эталонные тесты без ключа и сети
+check "04: python3 scripts/tests/test_eval_report.py" bash -c "cd '$ROOT' && env -u ANTHROPIC_API_KEY -u GOOGLE_API_KEY python3 scripts/tests/test_eval_report.py >/dev/null 2>&1"
+
 # 04: модель печатается; неверный JD_EVAL_PROVIDER — понятная ошибка; ключ не печатается
 OUT04=$(cd "$ROOT" && env -u GOOGLE_API_KEY JD_EVAL_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-ant-test-marker scripts/04-eval.sh --dry-run 2>&1)
 check "04 dry-run: модель Anthropic напечатана" bash -c 'case "$1" in *"модель: Anthropic"*) true;; *) false;; esac' _ "$OUT04"
