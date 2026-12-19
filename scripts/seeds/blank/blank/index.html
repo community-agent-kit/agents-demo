@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Бланк</title>
+<style>
+  body { font-family: sans-serif; max-width: 420px; margin: 2rem auto; }
+  label { display: block; margin-top: 1rem; }
+  select, button { font-size: 1rem; padding: .3rem; }
+  #result { margin-top: 1.5rem; }
+</style>
+</head>
+<body>
+<h1>Бланк</h1>
+<form id="f">
+  <label>Группа</label>
+  <select id="group"><option>7A</option><option>7B</option><option>8A</option></select>
+  <label>Неделя</label>
+  <select id="week"></select>
+  <p><button type="button" id="go">Собрать</button></p>
+</form>
+<div id="result"></div>
+<script>
+  var w = document.getElementById('week');
+  for (var i = 1; i <= 9; i++) { var o = document.createElement('option'); o.textContent = i; w.appendChild(o); }
+  document.getElementById('go').addEventListener('click', function () {
+    var g = document.getElementById('group').value, n = w.value;
+    document.getElementById('result').innerHTML =
+      '<p>Бланк: ' + g + ', неделя ' + n + '</p><a href="#">Открыть</a>';
+  });
+</script>
+</body>
+</html>
