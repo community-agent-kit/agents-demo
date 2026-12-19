@@ -19,10 +19,17 @@ for f in scripts/*.sh scripts/tests/*.sh; do check "bash -n $f" bash -n "$f"; do
 TMPD=$(mktemp -d); trap 'rm -rf "$TMPD"' EXIT
 export WS_HOME="$TMPD/ws"
 
-for args in "01-first-run.sh --dry-run" "02-good-task.sh --dry-run" "03-bad-task.sh --dry-run --task 2" "04-eval.sh --dry-run --cli"; do
+for args in "01-first-run.sh --dry-run" "02-good-task.sh --dry-run" "03-bad-task.sh --dry-run --task 2" "04-eval.sh --dry-run --cli" "04-eval.sh --dry-run"; do
   # shellcheck disable=SC2086
   check "dry-run: $args" bash -c "cd '$ROOT' && scripts/$args >/dev/null 2>&1"
 done
+
+# 04: модель печатается; неверный JD_EVAL_PROVIDER — понятная ошибка; ключ не печатается
+OUT04=$(cd "$ROOT" && env -u GOOGLE_API_KEY JD_EVAL_PROVIDER=anthropic ANTHROPIC_API_KEY=sk-ant-test-marker scripts/04-eval.sh --dry-run 2>&1)
+check "04 dry-run: модель Anthropic напечатана" bash -c 'case "$1" in *"модель: Anthropic"*) true;; *) false;; esac' _ "$OUT04"
+check "04 dry-run: ключ не напечатан" bash -c 'case "$1" in *sk-ant-test-marker*) false;; *) true;; esac' _ "$OUT04"
+check "04 dry-run: оценка по случаям с метриками в adk web" bash -c 'case "$1" in *verdict_match*role_order_match*) true;; *) false;; esac' _ "$OUT04"
+check "04: неверный JD_EVAL_PROVIDER — код 1" bash -c "cd '$ROOT' && ! JD_EVAL_PROVIDER=bogus scripts/04-eval.sh --dry-run >/dev/null 2>&1"
 
 # Функции вызываются в подоболочке; имитируем Linux, даже если запуск на macOS
 run_fn() { # run_fn <PATH> <тело>: печатает вывод, код в $RC
