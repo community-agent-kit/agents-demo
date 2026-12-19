@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 04: оценка ДИ через ADK одной командой.
 # Без флага: обновляет agents-jobs, ставит зависимости, поднимает adk web в фоне, внутри него прогоняет
-# оценку по случаям (auditor_broken, auditor_agent — verdict_match; manager_agent — role_order_match),
+# оценку: аудиторы — одна на набор, менеджер — по случаю (auditor_broken, auditor_agent — verdict_match; manager_agent — role_order_match),
 # печатает итог и роли из трассы good_task/bad_task, открывает браузер на результате good_task (там нажать «Traces»). С --cli — pytest через tools/adk_run.sh.
 # Использование: scripts/04-eval.sh [--cli] [--dry-run]
 # Модель: JD_EVAL_PROVIDER=anthropic|gemini; без неё — по найденному ключу (ANTHROPIC_API_KEY, затем GOOGLE_API_KEY);
@@ -114,7 +114,7 @@ fi
 step "запускаю adk web в фоне на свободном порту и жду ответа"
 if [ "$DRY_RUN" -eq 1 ]; then
   note "[dry-run] (cd $JD_DIR/eval && JD_EVAL_PROVIDER=$PROVIDER $KEYVAR=<ключ> ../.venv/bin/adk web --port <порт>) в фоне; ждать ответа до 120 с"
-  note "[dry-run] оценка внутри adk web по случаям: auditor_broken и auditor_agent (auditor_jd, verdict_match), manager_agent (manager_jd: good_task, bad_task; role_order_match)"
+  note "[dry-run] оценка внутри adk web (аудиторы — одна на набор, менеджер — по случаю): auditor_broken и auditor_agent (auditor_jd, verdict_match), manager_agent (manager_jd: good_task, bad_task; role_order_match)"
   note "[dry-run] ждать, пока adk web отдаст агентов auditor_agent, auditor_broken, auditor_v1, manager_agent и их наборы"
   note "[dry-run] после итога: трасса good_task и bad_task из http://127.0.0.1:<порт>/dev/apps/manager_agent/debug/trace/session/<session_id> — число записей и роли"
   python3 -I "$SCRIPT_DIR/eval_report.py" hints
@@ -147,7 +147,7 @@ note "adk web: $BASE (pid $APID), журнал: $WEBLOG"
 step "жду, пока adk web загрузит агентов и наборы оценки"
 python3 -I "$SCRIPT_DIR/eval_report.py" wait "$BASE" || fail "adk web не загрузил агентов или наборы оценки" "посмотрите $WEBLOG и запустите скрипт снова"
 
-step "оценка внутри adk web по случаям, по одному (около 2–4 минут)"
+step "оценка внутри adk web: аудиторы — одна оценка на набор, менеджер — по случаю (около 2–4 минут)"
 RESF="$JD_DIR/results/adk/web-$PROVIDER.json"
 rc=0
 # разбор и итог — scripts/eval_report.py (тесты без ключа: python3 scripts/tests/test_eval_report.py)

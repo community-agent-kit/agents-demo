@@ -557,7 +557,7 @@
    "_source": "manager_agent_manager_jd_1797688585.11328.evalset_result.json"
   },
   "good_task": {
-   "final_eval_status": 1,
+   "final_eval_status": 2,
    "session_id": "adk-eval-session-dd2599a3-24e7-452e-939f-d11b4cadd6d8",
    "user_id": "eval",
    "eval_metric_result_per_invocation": [

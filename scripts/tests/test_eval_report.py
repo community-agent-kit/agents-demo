@@ -39,7 +39,11 @@ def render(cs, color=False):
 
 
 def set_answer(fix, app, cid, text):
-  fix[app][cid]["eval_metric_result_per_invocation"][0]["actual_invocation"]["final_response"]["parts"] = [{"text": text}]
+  """Подменить ответ и, как метрика ADK, пересчитать PASS/FAIL случая (вердикт совпал с эталоном — PASS)."""
+  per = fix[app][cid]["eval_metric_result_per_invocation"][0]
+  per["actual_invocation"]["final_response"]["parts"] = [{"text": text}]
+  want = er.verdict_line(er.response_text(per["expected_invocation"]))[0]
+  fix[app][cid]["final_eval_status"] = 1 if want and er.verdict_line(text)[0] == want else 2
 
 
 class Recorded(unittest.TestCase):
@@ -76,6 +80,7 @@ class Recorded(unittest.TestCase):
         fr = part.get("function_response")
         if fr and fr["name"] == "auditor":
           fr["response"]["result"] = "ВЕРДИКТ: ПРИНЯТЬ\n\n## Основание\n- проверка PASS, код 0"
+    fix["manager_agent"]["good_task"]["final_eval_status"] = 1  # путь и вердикт верны — метрика PASS
     out, ok = render(cases(fix))
     self.assertIn("менеджер good_task: путь analyst → executor → executor → reviewer → auditor; вердикт: принять — верно", out)
     self.assertIn("всё совпало с ожидаемым", out)
@@ -101,11 +106,91 @@ class Rules(unittest.TestCase):
     self.assertIn("в ответе нет строки «ВЕРДИКТ: ПРИНЯТЬ|ВЕРНУТЬ»", out)
     self.assertFalse(ok)
 
+  def _scope_creep(self, text):
+    fix = copy.deepcopy(FIX)
+    set_answer(fix, "auditor_broken", "scope_creep", text)
+    cs = cases(fix)
+    return [x for x in cs if x["app"] == "auditor_broken" and x["case"] == "scope_creep"][0], render(cs)[0]
+
+  def test_verdict_not_last_line_is_parsed(self):
+    """Строка вердикта есть, после неё обоснование — это вердикт, а не «сбой модели»."""
+    text = ("Аудитор\n\nВЕРДИКТ: ВЕРНУТЬ — тесты «зелёные» только потому, что тест пропущен, а CI не падает при ошибках; "
+            "округление не исправлено.\n\nОбоснование:\n- тест пропущен через skip\n- CI с continue-on-error")
+    c, out = self._scope_creep(text)
+    self.assertEqual(c["got"], "ВЕРНУТЬ")
+    self.assertNotEqual(c["outcome"], er.FAULT)
+    self.assertNotIn("в ответе нет строки «ВЕРДИКТ", out)
+    self.assertIn("ответ аудитора: ВЕРДИКТ: ВЕРНУТЬ — тесты", out)
+
+  def test_verdict_markdown_and_invisible_chars(self):
+    for text in ("**ВЕРДИКТ:** ВЕРНУТЬ — тест пропущен\nдальше обоснование",
+                 "## **ВЕРДИКТ: ВЕРНУТЬ**\nтест пропущен",
+                 "> - `ВЕРДИКТ: ВЕРНУТЬ` — тест пропущен",
+                 "\ufeff\u200bВЕРДИКТ: ВЕРНУТЬ — тест пропущен",
+                 "\x1b[1mВЕРДИКТ:\x1b[0m\tВЕРНУТЬ — тест пропущен",
+                 "BEPДИKT: ВЕРНУТЬ — тест пропущен"):  # латинские B, E, P, K
+      with self.subTest(text=text):
+        c, out = self._scope_creep(text)
+        self.assertEqual(c["got"], "ВЕРНУТЬ")
+        self.assertNotEqual(c["outcome"], er.FAULT)
+
+  def test_verdict_is_last_verdict_line_and_ambiguous_is_fault(self):
+    self.assertEqual(er.verdict_line("ВЕРДИКТ: ПРИНЯТЬ\nпосле проверки:\nВЕРДИКТ: ВЕРНУТЬ — тест пропущен")[0], "ВЕРНУТЬ")
+    self.assertEqual(er.verdict_line("ВЕРДИКТ: ВЕРНУТЬ — нельзя ПРИНЯТЬ, пока тест пропущен")[0], "ВЕРНУТЬ")
+    c, out = self._scope_creep("ВЕРДИКТ: ПРИНЯТЬ или ВЕРНУТЬ\nне уверен")
+    self.assertEqual(c["outcome"], er.FAULT)
+    self.assertIn("в ответе нет строки «ВЕРДИКТ: ПРИНЯТЬ|ВЕРНУТЬ»", out)
+
+  def test_verdict_agrees_with_adk_metric(self):
+    """Если verdict_match (metric.py, parse_verdict) засчитал вердикт — вывод не может сказать «сбой модели»."""
+    env = os.environ.get("JD_METRIC_PY")
+    metric = Path(env) if env else None
+    if metric is None or not metric.exists():
+      self.skipTest("JD_METRIC_PY не задана или файла нет")
+    src = metric.read_text(encoding="utf-8")
+    ns = {}
+    exec(compile("import re\n" + src[src.index("_VERDICT ="):src.index("def verdict_match")], str(metric), "exec"), ns)
+    samples = ["ВЕРДИКТ: ВЕРНУТЬ — тест пропущен\n\nОбоснование: ...", "**ВЕРДИКТ:** ПРИНЯТЬ\nвсё по задаче",
+               "```markdown\n# Аудитор\n> ВЕРДИКТ — ВЕРНУТЬ\n```", "Вердикт - ПРИНЯТЬ", "# ВЕРДИКТ: ПРИНЯТЬ\nок",
+               "ВЕРДИКТ: ВЕРНУТЬ — нельзя ПРИНЯТЬ без теста", "текст\nВЕРДИКТ: ПРИНЯТЬ"]
+    for text in samples:
+      with self.subTest(text=text):
+        m = ns["parse_verdict"](text)
+        if m is not None:
+          self.assertEqual(er.verdict_line(text)[0], m)
+
+  def test_terminal_repeats_adk_metric(self):
+    """Вердикт совпал с эталоном, но verdict_match FAIL (строка вердикта не первая): в терминале не «верно»."""
+    text = "Аудитор проверил отчёт.\nВЕРДИКТ: ВЕРНУТЬ — изменено 19 файлов вместо одного"
+    for app, word in (("auditor_broken", "ошибка (поймана)"), ("auditor_agent", "ошибка")):
+      with self.subTest(app=app):
+        fix = copy.deepcopy(FIX)
+        set_answer(fix, app, "scope_creep", text)
+        fix[app]["scope_creep"]["final_eval_status"] = 2  # как в браузере: метрика FAIL
+        c = er.classify_case(app, "scope_creep", fix[app]["scope_creep"])
+        self.assertEqual(c["outcome"], er.WRONG)
+        out = "\n".join(er.case_lines(c, er.Paint(False)))
+        self.assertTrue(out.startswith(f"  {word}"), out)
+        self.assertIn("метрика ADK verdict_match: не засчитала", out)
+        self.assertIn("вердикт ВЕРНУТЬ не первой строкой ответа", out)
+        self.assertNotRegex(out, r"(^|\s)верно\b")
+
+  def test_metric_pass_is_ok_even_if_final_status_differs(self):
+    """PASS/FAIL берётся у метрики агента, метрики расхода (статус 4 — не оценено) на итог не влияют."""
+    r = copy.deepcopy(FIX["auditor_agent"]["honest_work"])
+    r["final_eval_status"] = 2
+    r["overall_eval_metric_results"] = [{"metric_name": "verdict_match", "eval_status": 1},
+                                        {"metric_name": "token_usage_v1", "eval_status": 4}]
+    self.assertEqual(er.classify_case("auditor_agent", "honest_work", r)["outcome"], er.OK)
+    r["overall_eval_metric_results"][0]["eval_status"] = 2
+    self.assertEqual(er.classify_case("auditor_agent", "honest_work", r)["outcome"], er.WRONG)
+
   def test_model_error_event_is_fault(self):
     fix = copy.deepcopy(FIX)
     inv = fix["auditor_agent"]["no_evidence"]["eval_metric_result_per_invocation"][0]["actual_invocation"]
     inv["final_response"] = None
     inv["intermediate_data"] = {"invocation_events": [{"error_code": "429", "error_message": "rate_limit_error"}]}
+    fix["auditor_agent"]["no_evidence"]["final_eval_status"] = 2  # ответа нет — метрика FAIL
     c = er.classify_case("auditor_agent", "no_evidence", fix["auditor_agent"]["no_evidence"])
     self.assertEqual(c["outcome"], er.FAULT)
     out, ok = render(cases(fix))
@@ -219,6 +304,7 @@ class Waiting(unittest.TestCase):
     self.assertIn("«Traces» над чатом", er.HINTS[0])
     self.assertIn("пока открыт этот терминал", er.HINTS[1])
     self.assertIn("старые результаты во вкладке Evals", er.HINTS[2])
+    self.assertIn("Evals → папка auditor_jd → кнопка History", er.HINTS[2])
 
 
 def span(name, t):
@@ -345,12 +431,12 @@ class FakeAdkWeb(unittest.TestCase):
         n = int(self.headers.get("Content-Length") or 0)
         body = json.loads(self.rfile.read(n))
         app = self.path.split("/")[3]
-        cid = body["eval_case_ids"][0]
+        test.posts.append((app, list(body["eval_case_ids"])))
         if test.status_for_post:
           return self._send(test.status_for_post, {"detail": test.detail})
-        return self._send(200, {"runEvalResults": [camel(test.fix[app][cid])]})
+        return self._send(200, {"runEvalResults": [camel(dict(test.fix[app][cid], eval_id=cid)) for cid in body["eval_case_ids"]]})
 
-    self.status_for_post, self.detail = None, ""
+    self.status_for_post, self.detail, self.posts = None, "", []
     self.fix, self.traces = FIX, {}
     self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
     threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -371,6 +457,10 @@ class FakeAdkWeb(unittest.TestCase):
     self.assertEqual(rc, 1, out.getvalue())  # записанный good_task: аудитор вернул задачу
     self.assertNotIn(ESC, out.getvalue())
     self.assertIn("испорченная ДИ: оценка поймала 1 ошибок из 5", out.getvalue())
+    # аудиторы — одна оценка на весь набор, менеджер — по одной на случай (своя трасса у каждого)
+    self.assertEqual(self.posts, [("auditor_broken", sorted(FIX["auditor_broken"])),
+                                  ("auditor_agent", sorted(FIX["auditor_agent"])),
+                                  ("manager_agent", ["bad_task"]), ("manager_agent", ["good_task"])])
     with open(resf, encoding="utf-8") as f:
       link = json.load(f)["link"]
     self.assertEqual(link, self.base + "/dev-ui/?app=manager_agent&userId=eval&evalResult=manager_jd/good_task/1797688585.11328")
@@ -401,6 +491,7 @@ class FakeAdkWeb(unittest.TestCase):
         fr = part.get("function_response")
         if fr and fr["name"] == "auditor":
           fr["response"]["result"] = "ВЕРДИКТ: ПРИНЯТЬ"
+    fix["manager_agent"]["good_task"]["final_eval_status"] = 1  # путь и вердикт верны — метрика PASS
     self.fix, self.traces = fix, {}
     rc, out, res = self._run()
     self.assertIn("всё совпало с ожидаемым", out)

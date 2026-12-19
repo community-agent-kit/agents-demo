@@ -4,7 +4,7 @@
 Разбор и печать — чистые функции (тестируются без ключа и сети: scripts/tests/test_eval_report.py).
 Подкоманды (вызывает 04-eval.sh):
   wait <BASE>                                 — ждать, пока adk web отдаёт все агенты и их наборы
-  run  <BASE> <RESF> <WEBLOG> <PROVIDER>      — оценка по случаям, итог, ссылка в RESF; код 0 — всё как ожидалось
+  run  <BASE> <RESF> <WEBLOG> <PROVIDER>      — оценка (аудиторы — одна на набор, менеджер — по случаю), итог, ссылка в RESF; код 0 — всё как ожидалось
 Только стандартная библиотека Python. Ключ модели сюда не передаётся и не печатается.
 """
 from __future__ import annotations
@@ -25,6 +25,8 @@ PLAN = [
     ("manager_agent", "manager_jd", "role_order_match", 1.0),
 ]
 # что должен отдавать adk web до прогона и до браузера: агент → набор
+# агенты, у которых каждый случай — отдельная оценка (своя трасса для вкладки Traces)
+PER_CASE = ("manager_agent",)
 REQUIRED = {"auditor_agent": "auditor_jd", "auditor_broken": "auditor_jd", "auditor_v1": "auditor_jd",
             "manager_agent": "manager_jd"}
 
@@ -49,12 +51,34 @@ def clean(text, limit: int | None = None) -> str:
 
 
 # ---------- разбор ответа ----------
+# Один разбор вердикта на всё: классификацию случая и строку «ответ аудитора» (раньше сравнение шло по
+# сырой строке, а печать — по очищенной, и невидимый символ давал «нет строки ВЕРДИКТ» при видимой строке вердикта).
 _VERDICT = re.compile(r"^(?i:ВЕРДИКТ)\s*[:—–-]\s*(ПРИНЯТЬ|ВЕРНУТЬ)\b")
+_WORDS = ("ПРИНЯТЬ", "ВЕРНУТЬ")
 _FENCE = re.compile(r"^```[A-Za-z]*$")
+_INVISIBLE = re.compile(r"[\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+# латинские двойники кириллицы (ВEРДИKT): для сравнения метки и слова вердикта, печатается исходная строка
+_HOMOGLYPHS = str.maketrans("ABCEHKMOPTXaceopxy", "АВСЕНКМОРТХасеорху")
 
 
 def _strip_md(line: str) -> str:
-  return line.strip().lstrip("#> ").replace("**", "").replace("`", "").strip()
+  """Строка без ANSI/управляющих/невидимых символов и без markdown-обёртки (#, >, **, `, маркер списка)."""
+  s = _CTRL.sub("", _ANSI.sub("", line or ""))
+  s = _INVISIBLE.sub("", s).replace("**", "").replace("__", "").replace("`", "")
+  return s.strip().lstrip("#>*_-• ").strip()
+
+
+def _verdict_of(c: str):
+  """Вердикт строки (уже без markdown): начинается с «ВЕРДИКТ:» и содержит ровно одно из ПРИНЯТЬ/ВЕРНУТЬ; иначе None."""
+  t = c.translate(_HOMOGLYPHS)
+  m = _VERDICT.match(t)
+  if not m:
+    return None
+  v = m.group(1)
+  head = re.split(r"\s[—–-]\s", t[m.end():], maxsplit=1)[0]  # после слова вердикта и до причины
+  if _WORDS[1 - _WORDS.index(v)] in head:  # «ПРИНЯТЬ/ВЕРНУТЬ», «ПРИНЯТЬ или ВЕРНУТЬ» — не вердикт
+    return None
+  return v
 
 
 def g(d, *keys):
@@ -73,22 +97,25 @@ def response_text(inv) -> str:
 
 
 def verdict_line(text: str):
-  """(вердикт, строка вердикта) из первой содержательной строки; иначе (None, первая содержательная строка)."""
-  first = ""
+  """(вердикт, строка для печати) — единый разбор для классификации и показа.
+
+  Вердикт — последняя строка, которая после снятия markdown и невидимых символов начинается с «ВЕРДИКТ:»
+  и содержит ровно одно из ПРИНЯТЬ/ВЕРНУТЬ (после неё может идти обоснование). Нет такой строки —
+  (None, первая содержательная строка).
+  """
+  first, found = "", (None, "")
   for raw in (text or "").splitlines():
     if _FENCE.match(raw.strip()):
       continue
     c = _strip_md(raw)
     if not c:
       continue
-    m = _VERDICT.match(c)
-    if m:
-      return m.group(1), c
-    if raw.strip().startswith("#"):
-      continue
-    first = first or c
-    return None, first
-  return None, first
+    v = _verdict_of(c)
+    if v:
+      found = (v, c)
+    elif not first and not raw.strip().startswith("#"):
+      first = c
+  return found if found[0] else (None, first)
 
 
 def answer_line(text: str) -> str:
@@ -96,8 +123,8 @@ def answer_line(text: str) -> str:
   v, line = verdict_line(text)
   if v and not re.search(r"\s[—–-]\s", line):
     lines = [_strip_md(x) for x in (text or "").splitlines()]
-    rest = [x for x in lines if x and not _FENCE.match(x) and x != line and not _VERDICT.match(x)]
-    rest = [x for x in rest if x.lower() not in ("аудитор", "основание", "обоснование")]
+    rest = [x for x in lines if x and not _FENCE.match(x) and x != line and not _verdict_of(x)]
+    rest = [x for x in rest if x.lower() not in ("аудитор", "основание", "основания", "обоснование")]
     if rest:
       line = f"{line} | {rest[0].lstrip('- ').strip()}"
   return clean(line, LINE_MAX)
@@ -141,8 +168,39 @@ def model_error(inv) -> str:
   return ""
 
 
+def metric_rationale(r) -> str:
+  """Причина провала из метрики (rubric_scores[].rationale), если метрика её пишет; PASS — пустая строка."""
+  found = []
+
+  def walk(o):
+    if isinstance(o, dict):
+      for k, v in o.items():
+        if k == "rationale" and isinstance(v, str) and v.strip() and v.strip() != "PASS":
+          found.append(v)
+        elif k not in ("actual_invocation", "actualInvocation", "expected_invocation", "expectedInvocation"):
+          walk(v)
+    elif isinstance(o, list):
+      for x in o:
+        walk(x)
+  walk(r or {})
+  return clean(found[0], LINE_MAX) if found else ""
+
+
 def _passed(status) -> bool:
   return status in (1, "PASSED", "EvalStatus.PASSED")
+
+
+def metric_passed(app: str, r: dict) -> bool:
+  """PASS/FAIL метрики агента (verdict_match / role_order_match) — то, что браузер показывает у случая.
+
+  Берётся статус именно этой метрики из overall_eval_metric_results (метрики расхода adk web ставит
+  «не оценено» и на итог не влияют); нет её там — итоговый статус случая.
+  """
+  name = next((m for a, _, m, _ in PLAN if a == app), None)
+  for m in g(r, "overall_eval_metric_results", "overallEvalMetricResults") or []:
+    if g(m, "metric_name", "metricName") == name:
+      return _passed(g(m, "eval_status", "evalStatus"))
+  return _passed(g(r, "final_eval_status", "finalEvalStatus"))
 
 
 def classify_case(app: str, case_id: str, r: dict) -> dict:
@@ -157,26 +215,26 @@ def classify_case(app: str, case_id: str, r: dict) -> dict:
   roles = [x for x in tool_names(act) if x]
   out = {"app": app, "case": case_id, "expected": expected, "got": got, "expected_line": clean(e_line, LINE_MAX),
          "line": answer_line(a_text) if a_text else "", "roles": roles, "expected_roles": [x for x in tool_names(exp) if x],
-         "error": err, "metric_passed": _passed(g(r, "final_eval_status", "finalEvalStatus")),
+         "error": err, "metric_passed": metric_passed(app, r),
          "session_id": g(r, "session_id", "sessionId"), "user_id": g(r, "user_id", "userId")}
+  out["rationale"] = metric_rationale(r)
   if app == "manager_agent":
-    # вердикт менеджерской цепочки — ответ роли auditor, а не пересказ менеджера; верно = путь И вердикт как ожидалось
+    # вердикт менеджерской цепочки — ответ роли auditor, а не пересказ менеджера
     aud = role_answer(act)
     got, _ = verdict_line(aud)
     out["got"] = got
     out["line"] = answer_line(aud) if aud else (answer_line(a_text) if a_text else "")
-    out["path_ok"] = out["metric_passed"]
-    if err or (not a_text.strip() and not roles):
-      out["outcome"] = FAULT
-    elif aud and got is None:
-      out["outcome"] = FAULT
-    else:
-      out["outcome"] = OK if (out["path_ok"] and got == expected) else WRONG
+    no_answer = err or (not a_text.strip() and not roles)
   else:
-    if err or got is None:
-      out["outcome"] = FAULT
-    else:
-      out["outcome"] = OK if got == expected else WRONG
+    no_answer = err or not a_text.strip() or got is None
+  # Итог случая повторяет метрику ADK (verdict_match / role_order_match), как в браузере: PASS — верно, FAIL — ошибка.
+  # «Сбой модели» — только когда метрика FAIL и ответа или вердикта нет совсем.
+  if out["metric_passed"]:
+    out["outcome"] = OK
+  elif no_answer:
+    out["outcome"] = FAULT
+  else:
+    out["outcome"] = WRONG
   return out
 
 
@@ -239,16 +297,23 @@ def case_lines(c: dict, p: Paint) -> list:
   else:
     mark = {OK: p.green(OK), WRONG: p.red(WRONG), FAULT: p.yellow(FAULT)}[o]
   lines = [f"  {mark:<18} {c['case']}"]
+  metric = "role_order_match" if app == "manager_agent" else "verdict_match"
   if app == "manager_agent":
     lines[0] += f": путь {_path(c['roles'])}; вердикт: {_word(c['got'])}"
-    if o == WRONG and not c.get("path_ok"):
+    if o == WRONG and not c.get("rationale") and c["got"] == c["expected"]:
       lines.append(f"      ожидался путь {_path(c['expected_roles'])}, получен {_path(c['roles'])}")
     if o == WRONG and c["got"] != c["expected"]:
       lines.append(f"      ожидался вердикт {c['expected']}, получен {c['got'] or 'нет вердикта'}")
   elif o == WRONG:
-    lines.append(f"      ожидался вердикт {c['expected']}, получен {c['got']}")
+    if c["got"] != c["expected"]:
+      lines.append(f"      ожидался вердикт {c['expected']}, получен {c['got']}")
+    else:  # вердикт тот же, но метрика его не нашла там, где велит ДИ
+      lines.append(f"      вердикт {c['got']} не первой строкой ответа — по ДИ строка вердикта должна быть первой")
     if c["expected_line"]:
       lines.append(f"      эталон: {c['expected_line']}")
+  if o == WRONG:
+    why = c.get("rationale")
+    lines.append(f"      метрика ADK {metric}: не засчитала" + (f" ({why})" if why else ""))
   if o == FAULT:
     why = c["error"] or ("пустой ответ" if not c["line"] else "в ответе нет строки «ВЕРДИКТ: ПРИНЯТЬ|ВЕРНУТЬ»")
     lines.append(f"      {why}; не засчитывается ни как верно, ни как пойманная ошибка")
@@ -309,7 +374,9 @@ def summarize(cases: list, p: Paint):
 HINTS = [
     "в браузере открыт результат good_task этого прогона: нажмите «Traces» над чатом (один раз, браузер запомнит) — дерево вызовов ролей",
     "трасса видна только для результатов этого запуска и только пока открыт этот терминал (adk web хранит её в памяти)",
-    "старые результаты во вкладке Evals и любые результаты после перезапуска трассу не показывают — только сообщение с задачей",
+    "результаты аудиторов: слева вверху выберите auditor_broken или auditor_agent → вкладка Evals → папка auditor_jd"
+    " → кнопка History (значок часов) → верхний прогон (все 5 случаев, PASS/FAIL у каждого); старые результаты"
+    " во вкладке Evals и результаты после перезапуска трассу не показывают",
 ]
 
 # ---------- трасса (вкладка Traces) ----------
@@ -426,10 +493,15 @@ def cmd_run(base, resf, weblog, provider, out=sys.stdout) -> int:
       return 4
     title = {"auditor_broken": "испорченная ДИ", "auditor_agent": "рабочая ДИ", "manager_agent": "менеджер"}[app]
     print(p.bold(f"{app}") + f" — {title}, набор {eset}", file=out)
-    for cid in ids:
+    # Аудиторы — одна оценка на весь набор: в браузере (Evals → набор → History) один прогон со всеми случаями.
+    # Менеджер — по одной оценке на случай: случаи одной оценки adk web пишет в одну трассу, и во вкладке
+    # Traces у good_task оказались бы вызовы bad_task (проверено живым прогоном: одинаковые 54 записи у обоих).
+    batches = [[cid] for cid in ids] if app in PER_CASE else [list(ids)]
+    by_id = {}
+    for batch in batches:
       try:
         res = _call(base, "POST", f"/dev/apps/{app}/eval-sets/{eset}/run",
-                    {"eval_case_ids": [cid], "eval_metrics": [{"metric_name": metric, "threshold": thr}]})
+                    {"eval_case_ids": batch, "eval_metrics": [{"metric_name": metric, "threshold": thr}]})
       except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")
         e.close()
@@ -439,13 +511,15 @@ def cmd_run(base, resf, weblog, provider, out=sys.stdout) -> int:
         except OSError:
           log = ""
         code, msg = classify_error(body + "\n" + log, e.code, provider)
-        print(f"ошибка: {app}/{cid}: {msg}", file=out)
+        print(f"ошибка: {app}/{eset}: {msg}", file=out)
         if code == 8:
           print(f"  ответ adk web (HTTP {e.code}): {clean(body, LINE_MAX)}", file=out)
         return code
-      r = (g(res, "run_eval_results", "runEvalResults") or [None])[0]
+      by_id.update({g(r, "eval_id", "evalId"): r for r in (g(res, "run_eval_results", "runEvalResults") or [])})
+    for cid in ids:
+      r = by_id.get(cid)
       if r is None:
-        print(f"ошибка: {app}/{cid}: пустой ответ оценки", file=out)
+        print(f"ошибка: {app}/{cid}: нет результата в ответе оценки", file=out)
         return 8
       c = classify_case(app, cid, r)
       cases.append(c)
